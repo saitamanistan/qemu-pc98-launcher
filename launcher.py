@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """qemu-pc98-launcher — GTK3 control panel for kaz's qemu-pc98 build.
 
-Drives the QEMU build in ~/qemu-pc98 through its HMP monitor socket
-(~/pc98-mon.sock, the same socket run-pc98.sh uses):
+Drives a qemu-pc98 build through its HMP monitor socket
+(~/pc98-mon.sock, the same socket run-pc98.sh uses).  The QEMU
+binary defaults to the in-tree build in ~/qemu-pc98 and can be
+changed in the QEMU row (the choice is saved; $QEMU_PC98_BIN and
+PATH are honoured as fallbacks):
 
 - start QEMU with a machine type, HDD / HDD2 / FDD1 / FDD2 images,
   an optional PC-9801-86 sound board (YM2608 OPNA) and the optional
@@ -31,6 +34,7 @@ desktop and in headless X servers alike, with proper font smoothing
 
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -39,7 +43,9 @@ import time
 import zlib
 
 HOME = os.path.expanduser("~")
-QEMU_BIN = os.path.join(HOME, "qemu-pc98", "build", "qemu-system-i386")
+DEFAULT_QEMU_BIN = os.path.join(HOME, "qemu-pc98", "build",
+                                "qemu-system-i386")
+QEMU_BIN = DEFAULT_QEMU_BIN
 MON_SOCK = os.path.join(HOME, "pc98-mon.sock")
 BIOSLOG_SO = os.path.join(HOME, "pc98bioslog.so")
 BIOSLOG_FILE = os.path.join(HOME, "pc98-bios.log")
@@ -53,12 +59,26 @@ STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
                           "state.json")
 
 
-def _load_last_dir():
+def _load_state():
     try:
         with open(STATE_PATH) as f:
-            d = json.load(f).get("last_dir") or ""
+            state = json.load(f)
     except (OSError, ValueError):
-        return ""
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _save_state(state):
+    try:
+        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+        with open(STATE_PATH, "w") as f:
+            json.dump(state, f)
+    except OSError:
+        pass
+
+
+def _load_last_dir():
+    d = _load_state().get("last_dir") or ""
     return d if os.path.isdir(d) else ""
 
 
@@ -73,12 +93,9 @@ def remember_dir(path):
     if not d or not os.path.isdir(d):
         return
     LAST_DIR = d
-    try:
-        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-        with open(STATE_PATH, "w") as f:
-            json.dump({"last_dir": d}, f)
-    except OSError:
-        pass
+    state = _load_state()
+    state["last_dir"] = d
+    _save_state(state)
 
 
 def start_dir(current=""):
@@ -90,6 +107,43 @@ def start_dir(current=""):
             if d and os.path.isdir(d):
                 return d
     return HOME
+
+
+def _is_executable(path):
+    return bool(path) and os.path.isfile(path) and os.access(path,
+                                                             os.X_OK)
+
+
+def saved_qemu_bin():
+    """The QEMU binary path saved in the settings, or "" when it is
+    unset or no longer points at an executable."""
+    path = _load_state().get("qemu_bin") or ""
+    return path if _is_executable(path) else ""
+
+
+def set_qemu_bin(path):
+    """Persist the chosen QEMU binary path in the settings file."""
+    state = _load_state()
+    state["qemu_bin"] = path
+    _save_state(state)
+
+
+def qemu_bin():
+    """Resolve which QEMU binary to run.
+
+    Priority: the saved setting, $QEMU_PC98_BIN, a qemu-system-i386
+    found on PATH, then the in-tree build default.  Candidates that
+    do not point at an executable are skipped; if none qualifies,
+    the default is returned as-is so the caller can name it in an
+    error message.
+    """
+    for cand in (saved_qemu_bin(),
+                 os.environ.get("QEMU_PC98_BIN", ""),
+                 shutil.which("qemu-system-i386") or "",
+                 DEFAULT_QEMU_BIN):
+        if _is_executable(cand):
+            return cand
+    return DEFAULT_QEMU_BIN
 
 
 def fmt_for(path):
@@ -218,7 +272,7 @@ def build_command(machine="pc9821", hdd="", hdd2="", sasi="",
                   sasi2="", fd1="", fd2="",
                   bioslog=False, sound=True, sound_irq=12, share="",
                   share_ro=False, icount_shift=None):
-    cmd = [QEMU_BIN, "-machine", machine, "-display", "sdl",
+    cmd = [qemu_bin(), "-machine", machine, "-display", "sdl",
            "-monitor", f"unix:{MON_SOCK},server,nowait"]
     if icount_shift is not None:
         # Pace the guest with QEMU's instruction counter instead of
@@ -405,6 +459,51 @@ class DriveRow(Gtk.Box):
         self.entry.set_text(value)
 
 
+class BinaryRow(Gtk.Box):
+    """Picker row for the QEMU binary; the choice is persisted in
+    the settings file and used for the next start."""
+
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL,
+                         spacing=6)
+        lab = Gtk.Label(label="QEMU")
+        lab.set_width_chars(6)
+        lab.set_xalign(0)
+        self.pack_start(lab, False, False, 0)
+        self.entry = Gtk.Entry()
+        self.entry.set_text(qemu_bin())
+        self.entry.connect("activate", lambda *_: self.commit())
+        self.pack_start(self.entry, True, True, 0)
+        pick = Gtk.Button(label="選択…")
+        pick.connect("clicked", self._on_pick)
+        self.pack_start(pick, False, False, 0)
+
+    @property
+    def path(self):
+        return self.entry.get_text().strip()
+
+    def commit(self):
+        """Save the path currently shown in the entry, if any."""
+        if self.path:
+            set_qemu_bin(self.path)
+
+    def _on_pick(self, _btn):
+        dialog = Gtk.FileChooserDialog(
+            title="QEMUバイナリを選択", parent=self.get_toplevel(),
+            action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                           "_開く", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        dialog.set_current_folder(start_dir(self.path))
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if path:
+                remember_dir(path)
+                self.entry.set_text(path)
+                self.commit()
+        dialog.destroy()
+
+
 class LauncherWindow(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="qemu-pc98 ランチャー")
@@ -449,6 +548,8 @@ class LauncherWindow(Gtk.ApplicationWindow):
                        False, False, 0)
         root.pack_start(opt, False, False, 0)
 
+        self.qemu_row = BinaryRow()
+        root.pack_start(self.qemu_row, False, False, 0)
         self.hdd_row = DriveRow("HDD", runtime=False)
         root.pack_start(self.hdd_row, False, False, 0)
         self.hdd2_row = DriveRow("HDD2", runtime=False)
@@ -532,6 +633,17 @@ class LauncherWindow(Gtk.ApplicationWindow):
     def start(self):
         if monitor_alive():
             self._refresh()
+            return
+        self.qemu_row.commit()
+        binary = qemu_bin()
+        if not _is_executable(binary):
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text=f"QEMUバイナリが見つかりません: {binary}")
+            dialog.run()
+            dialog.destroy()
             return
         machine = "pc9821" if self.rb_9821.get_active() else "pc9801"
         fd1, fd2 = self.fd_rows[0].path, self.fd_rows[1].path
