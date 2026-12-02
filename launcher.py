@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""qemu-pc98-launcher — GTK3 control panel for kaz's qemu-pc98 build.
+
+Drives the QEMU build in ~/qemu-pc98 through its HMP monitor socket
+(~/pc98-mon.sock, the same socket run-pc98.sh uses):
+
+- start QEMU with a machine type, HDD / HDD2 / FDD1 / FDD2 images,
+  an optional PC-9801-86 sound board (YM2608 OPNA) and the optional
+  pc98bioslog plugin
+- optionally mount a host folder as a shared drive through the
+  fork's fat98 block driver (its own IDE slot, index 2; the guest
+  sees it as the next hard-disk letter, read/write or read-only)
+- swap or eject FDD1 / FDD2 while QEMU is running
+- reset, screenshot (saved as PNG under ~/pc98-shots), quit
+
+If a QEMU started elsewhere already owns the monitor socket, the
+panel attaches to it in control-only mode instead of starting a
+second instance.  Closing the panel leaves QEMU running.
+
+The HDD images can only be chosen at start time: QEMU cannot
+hot-swap the IDE system disks of a running guest.  Two IDE hard
+disks (HDD / HDD2) are supported.
+
+GTK3 is used because it renders with cairo: reliable on the Xfce
+desktop and in headless X servers alike, with proper font smoothing
+(the earlier Tk version's fonts looked jagged).
+"""
+
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+HOME = os.path.expanduser("~")
+QEMU_BIN = os.path.join(HOME, "qemu-pc98", "build", "qemu-system-i386")
+MON_SOCK = os.path.join(HOME, "pc98-mon.sock")
+BIOSLOG_SO = os.path.join(HOME, "pc98bioslog.so")
+BIOSLOG_FILE = os.path.join(HOME, "pc98-bios.log")
+SHOT_DIR = os.path.join(HOME, "pc98-shots")
+SHARE = "/mnt/hgfs/share"
+DEFAULT_HDD_CANDIDATES = [
+    os.path.join(SHARE, "HDD1.raw"),
+    os.path.join(HOME, "pc98-hdd.img"),
+]
+STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
+                          "state.json")
+
+
+def _load_last_dir():
+    try:
+        with open(STATE_PATH) as f:
+            d = json.load(f).get("last_dir") or ""
+    except (OSError, ValueError):
+        return ""
+    return d if os.path.isdir(d) else ""
+
+
+LAST_DIR = _load_last_dir()
+
+
+def remember_dir(path):
+    """Record the directory of a chosen file/folder so the next
+    picker opens there; persisted across restarts."""
+    global LAST_DIR
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    if not d or not os.path.isdir(d):
+        return
+    LAST_DIR = d
+    try:
+        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+        with open(STATE_PATH, "w") as f:
+            json.dump({"last_dir": d}, f)
+    except OSError:
+        pass
+
+
+def start_dir(current=""):
+    """Where a picker opens: the current entry's directory first,
+    then the remembered directory, then the home directory."""
+    for cand in (current, LAST_DIR):
+        if cand:
+            d = cand if os.path.isdir(cand) else os.path.dirname(cand)
+            if d and os.path.isdir(d):
+                return d
+    return HOME
+
+
+def fmt_for(path):
+    ext = os.path.splitext(path)[1].lower()
+    return {".d88": "d88", ".fdi": "fdi", ".nfd": "nfd"}.get(ext, "raw")
+
+
+def hdi_data_region(path):
+    """(offset, size) of the disk-data region of an HDI image, or None.
+
+    An HDI file prepends a header (4096 bytes in practice) to the raw
+    disk data.  Its fields are little-endian u32: header size at 0x08,
+    data size at 0x0C, then sector size, sectors/track, heads and
+    cylinders.  The QEMU fork has no HDI block driver, so an .hdi
+    attached as a plain file exposes the header as the first sectors
+    and the BIOS finds no IPL.  The sanity checks below make sure the
+    header really describes the file before it is trusted.
+    """
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(0x20)
+        if len(hdr) < 0x20:
+            return None
+        hsize, dsize, sec, spt, heads, cyls = struct.unpack_from(
+            "<6I", hdr, 0x08)
+        fsize = os.path.getsize(path)
+    except OSError:
+        return None
+    if hsize < 0x20 or hsize >= fsize:
+        return None
+    if not sec or not spt or not heads or not cyls:
+        return None
+    if not dsize or dsize > fsize - hsize:
+        return None
+    return hsize, dsize
+
+
+def hdd_drive_args(path, index):
+    """QEMU -drive arguments for one IDE hard-disk slot.
+
+    Plain images keep the historical form.  An .hdi image is wrapped
+    in the raw block driver with an offset, so QEMU sees only the
+    data region (the same bytes a stripped .raw file would present);
+    writes still land in the real file at the shifted offset.  An
+    .hdi whose header fails the sanity checks falls back to a plain
+    attach, with a warning on stderr.
+    """
+    if os.path.splitext(path)[1].lower() == ".hdi":
+        region = hdi_data_region(path)
+        if region is not None:
+            off, size = region
+            return ["-drive",
+                    f"if=ide,index={index},driver=raw,offset={off},"
+                    f"size={size},file.driver=file,file.filename={path}"]
+        print(f"warning: {path}: HDI header not understood; "
+              "attaching as a plain image", file=sys.stderr)
+    return ["-drive", f"file={path},if=ide,index={index},format=raw"]
+
+
+# Interrupt lines the PC-9801-86 sound board can be jumpered to.
+# Which line a sound driver waits on depends on the software, so the
+# launcher offers the plausible set; 12 is the historical default.
+OPNA_IRQ_CHOICES = (3, 5, 6, 10, 12, 13)
+
+
+def build_command(machine="pc9821", hdd="", hdd2="", fd1="", fd2="",
+                  bioslog=False, sound=True, sound_irq=12, share="",
+                  share_ro=False, icount_shift=None):
+    cmd = [QEMU_BIN, "-machine", machine, "-display", "sdl",
+           "-monitor", f"unix:{MON_SOCK},server,nowait"]
+    if icount_shift is not None:
+        # Pace the guest with QEMU's instruction counter instead of
+        # freezing the process: SIGSTOP duty-cycling made the guest
+        # miss vsync pulses (vsync-paced openings broke) and starved
+        # the audio buffer.  With icount + align, virtual time tracks
+        # real time, so vsync-paced code keeps its correct speed and
+        # only the CPU throughput is capped (shift 7 measured at a
+        # 386-class ~2.6M loop iterations/s with ~real-time frames).
+        cmd += ["-icount", f"shift={icount_shift},align=on,sleep=on"]
+    if sound:
+        cmd += ["-audiodev", "sdl,id=snd",
+                "-device", f"pc98-opna,audiodev=snd,irq={sound_irq}"]
+    if bioslog:
+        cmd += ["-plugin", f"{BIOSLOG_SO},log={BIOSLOG_FILE}"]
+    if hdd:
+        cmd += hdd_drive_args(hdd, 0)
+    if hdd2:
+        cmd += hdd_drive_args(hdd2, 1)
+    if share:
+        mode = "ro" if share_ro else "rw"
+        cmd += ["-drive",
+                f"file=fat98:{mode}:{share},format=raw,if=ide,index=2"]
+    for unit, path in ((0, fd1), (1, fd2)):
+        if path:
+            cmd += ["-drive",
+                    f"file={path},if=floppy,unit={unit},"
+                    f"format={fmt_for(path)},readonly=on"]
+        else:
+            # Attach the empty drive itself, read-only: without a
+            # device there is nothing for a later HMP "change" to swap
+            # media into (and DOS never assigns the drive a letter);
+            # without readonly=on the change itself fails with
+            # "Image is read-only" because the d88/fdi/nfd drivers
+            # cannot open media read-write.
+            cmd += ["-drive", f"if=floppy,unit={unit},readonly=on"]
+    return cmd
+
+
+def create_fixed_image(path, size_mb):
+    """Create a fixed-size (preallocated) raw disk image."""
+    size = int(size_mb) * 1024 * 1024
+    try:
+        subprocess.run(["fallocate", "-l", str(size), path],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        with open(path, "wb") as f:
+            f.truncate(size)
+
+
+def monitor_alive():
+    if not os.path.exists(MON_SOCK):
+        return False
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        s.connect(MON_SOCK)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def hmp(command):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(MON_SOCK)
+    try:
+        s.recv(4096)
+        s.sendall((command + "\n").encode())
+        time.sleep(0.3)
+        out = b""
+        s.settimeout(1.0)
+        try:
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                out += chunk
+                if out.rstrip().endswith(b"(qemu)"):
+                    break
+        except socket.timeout:
+            pass
+        return out.decode(errors="replace")
+    finally:
+        s.close()
+
+
+def ppm_to_png(ppm_path, png_path):
+    with open(ppm_path, "rb") as f:
+        data = f.read()
+    parts = data.split(b"\n", 3)
+    dims = parts[1].split()
+    w, h = int(dims[0]), int(dims[1])
+    raw = parts[3]
+    stride = w * 3
+    rows = b"".join(b"\x00" + raw[i * stride:(i + 1) * stride]
+                    for i in range(h))
+
+    def chunk(tag, payload):
+        c = struct.pack(">I", len(payload)) + tag + payload
+        return c + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(rows, 6))
+           + chunk(b"IEND", b""))
+    with open(png_path, "wb") as f:
+        f.write(png)
+
+
+if "--build-command" in sys.argv:
+    hdd = next((p for p in DEFAULT_HDD_CANDIDATES if os.path.exists(p)), "")
+    print(build_command(hdd=hdd))
+    sys.exit(0)
+
+import gi
+
+# kaz's desktop is Xfce on X11; without this, GTK may pick the
+# Wayland backend when the environment points at Wayland and the
+# window never reaches the X display.  Force X11 (the environment
+# may already carry a value, so this is not setdefault).
+os.environ["GDK_BACKEND"] = "x11"
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+
+class DriveRow(Gtk.Box):
+    """One image-picker row; FD rows also get runtime swap/eject.
+
+    With folder=True the picker selects a directory (shared folder).
+    """
+
+    def __init__(self, label, runtime, folder=False):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.folder = folder
+        lab = Gtk.Label(label=label)
+        lab.set_width_chars(6)
+        lab.set_xalign(0)
+        self.pack_start(lab, False, False, 0)
+        self.entry = Gtk.Entry()
+        self.pack_start(self.entry, True, True, 0)
+        pick = Gtk.Button(label="選択…")
+        pick.connect("clicked", self._on_pick)
+        self.pack_start(pick, False, False, 0)
+        clear = Gtk.Button(label="クリア")
+        clear.connect("clicked", lambda *_: self.entry.set_text(""))
+        self.pack_start(clear, False, False, 0)
+        self.swap_btn = None
+        self.eject_btn = None
+        if runtime:
+            self.swap_btn = Gtk.Button(label="入替…")
+            self.pack_start(self.swap_btn, False, False, 0)
+            self.eject_btn = Gtk.Button(label="イジェクト")
+            self.pack_start(self.eject_btn, False, False, 0)
+
+    def _on_pick(self, _btn):
+        win = self.get_toplevel()
+        action = (Gtk.FileChooserAction.SELECT_FOLDER if self.folder
+                  else Gtk.FileChooserAction.OPEN)
+        dialog = Gtk.FileChooserDialog(
+            title="フォルダを選択" if self.folder else "イメージを選択",
+            parent=win, action=action)
+        dialog.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                           "_開く", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        dialog.set_current_folder(start_dir(self.entry.get_text()))
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if path:
+                remember_dir(path)
+                self.entry.set_text(path)
+        dialog.destroy()
+
+    @property
+    def path(self):
+        return self.entry.get_text().strip()
+
+    @path.setter
+    def path(self, value):
+        self.entry.set_text(value)
+
+
+class LauncherWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="qemu-pc98 ランチャー")
+        self.set_default_size(760, -1)
+        self.proc = None
+        self.current_fd = ["", ""]
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(10)
+        root.set_margin_bottom(10)
+        root.set_margin_start(10)
+        root.set_margin_end(10)
+        self.add(root)
+
+        opt = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        opt.pack_start(Gtk.Label(label="マシン:"), False, False, 0)
+        self.rb_9821 = Gtk.RadioButton(label="pc9821")
+        self.rb_9801 = Gtk.RadioButton(label="pc9801",
+                                       group=self.rb_9821)
+        self.rb_9821.set_active(True)
+        opt.pack_start(self.rb_9821, False, False, 0)
+        opt.pack_start(self.rb_9801, False, False, 0)
+        self.sound_chk = Gtk.CheckButton(label="86音源")
+        self.sound_chk.set_active(True)
+        opt.pack_start(self.sound_chk, False, False, 0)
+        opt.pack_start(Gtk.Label(label="IRQ:"), False, False, 0)
+        self.irq_combo = Gtk.ComboBoxText()
+        for irq in OPNA_IRQ_CHOICES:
+            self.irq_combo.append_text(str(irq))
+        self.irq_combo.set_active(OPNA_IRQ_CHOICES.index(12))
+        opt.pack_start(self.irq_combo, False, False, 0)
+        self.log_chk = Gtk.CheckButton(label="BIOSログ")
+        opt.pack_start(self.log_chk, False, False, 0)
+        self.speed_chk = Gtk.CheckButton(label="速度制限")
+        opt.pack_start(self.speed_chk, False, False, 0)
+        speed_adj = Gtk.Adjustment(value=7, lower=4, upper=10,
+                                   step_increment=1, page_increment=1)
+        self.speed_spin = Gtk.SpinButton(adjustment=speed_adj,
+                                         numeric=True)
+        opt.pack_start(self.speed_spin, False, False, 0)
+        opt.pack_start(Gtk.Label(label="（大きいほど遅い）"),
+                       False, False, 0)
+        root.pack_start(opt, False, False, 0)
+
+        self.hdd_row = DriveRow("HDD", runtime=False)
+        root.pack_start(self.hdd_row, False, False, 0)
+        self.hdd2_row = DriveRow("HDD2", runtime=False)
+        root.pack_start(self.hdd2_row, False, False, 0)
+        share_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                            spacing=6)
+        self.share_row = DriveRow("共有", runtime=False, folder=True)
+        share_box.pack_start(self.share_row, True, True, 0)
+        self.share_ro_chk = Gtk.CheckButton(label="読取専用")
+        share_box.pack_start(self.share_ro_chk, False, False, 0)
+        root.pack_start(share_box, False, False, 0)
+        self.fd_rows = [DriveRow("FDD1", runtime=True),
+                        DriveRow("FDD2", runtime=True)]
+        for unit, row in enumerate(self.fd_rows):
+            row.swap_btn.connect("clicked",
+                                 lambda *_a, u=unit: self.swap_fd_dialog(u))
+            row.eject_btn.connect("clicked",
+                                  lambda *_a, u=unit: self.eject_fd(u))
+            root.pack_start(row, False, False, 0)
+
+        ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.start_btn = Gtk.Button(label="起動")
+        self.start_btn.connect("clicked", lambda *_: self.start())
+        ctl.pack_start(self.start_btn, False, False, 0)
+        self.reset_btn = Gtk.Button(label="リセット")
+        self.reset_btn.connect("clicked", lambda *_: self.reset())
+        ctl.pack_start(self.reset_btn, False, False, 0)
+        self.shot_btn = Gtk.Button(label="スクリーンショット")
+        self.shot_btn.connect("clicked", lambda *_: self.screenshot())
+        ctl.pack_start(self.shot_btn, False, False, 0)
+        self.quit_btn = Gtk.Button(label="QEMU終了")
+        self.quit_btn.connect("clicked", lambda *_: self.quit_qemu())
+        ctl.pack_start(self.quit_btn, False, False, 0)
+        self.create_btn = Gtk.Button(label="HDD作成…")
+        self.create_btn.connect("clicked",
+                                lambda *_: self.create_hdd_dialog())
+        ctl.pack_start(self.create_btn, False, False, 0)
+        root.pack_start(ctl, False, False, 0)
+
+        self.status = Gtk.Label(label="")
+        self.status.set_xalign(0)
+        root.pack_start(self.status, False, False, 0)
+
+        self.show_all()
+        hdd = next((p for p in DEFAULT_HDD_CANDIDATES
+                    if os.path.exists(p)), "")
+        self.hdd_row.path = hdd
+        self._refresh()
+        GLib.timeout_add(1000, self._refresh)
+
+    # -- state ------------------------------------------------------
+    def _own_running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _refresh(self):
+        own = self._own_running()
+        alive = own or monitor_alive()
+        for row in self.fd_rows:
+            row.swap_btn.set_sensitive(alive)
+            row.eject_btn.set_sensitive(alive)
+        self.start_btn.set_sensitive(not alive)
+        self.reset_btn.set_sensitive(alive)
+        self.shot_btn.set_sensitive(alive)
+        self.quit_btn.set_sensitive(alive)
+        if own:
+            text = "実行中（このランチャーから起動）"
+        elif alive:
+            text = "実行中（外部で起動されたQEMUに接続）"
+        else:
+            text = "未起動"
+        fd = [os.path.basename(p) if p else "（なし）"
+              for p in self.current_fd]
+        self.status.set_text(f"{text}　FDD1: {fd[0]}　FDD2: {fd[1]}")
+        return True
+
+    # -- actions ----------------------------------------------------
+    def start(self):
+        if monitor_alive():
+            self._refresh()
+            return
+        machine = "pc9821" if self.rb_9821.get_active() else "pc9801"
+        fd1, fd2 = self.fd_rows[0].path, self.fd_rows[1].path
+        shift = (self.speed_spin.get_value_as_int()
+                 if self.speed_chk.get_active() else None)
+        cmd = build_command(machine=machine, hdd=self.hdd_row.path,
+                            hdd2=self.hdd2_row.path,
+                            fd1=fd1, fd2=fd2,
+                            bioslog=self.log_chk.get_active(),
+                            sound=self.sound_chk.get_active(),
+                            sound_irq=int(
+                                self.irq_combo.get_active_text()),
+                            share=self.share_row.path,
+                            share_ro=self.share_ro_chk.get_active(),
+                            icount_shift=shift)
+        env = dict(os.environ)
+        deps = os.path.join(HOME, "qemu-deps", "usr", "lib",
+                            "x86_64-linux-gnu")
+        env["LD_LIBRARY_PATH"] = deps + ":" + env.get("LD_LIBRARY_PATH", "")
+        self.proc = subprocess.Popen(cmd, env=env,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self.current_fd = [fd1, fd2]
+        self._refresh()
+
+    def _change(self, unit, path):
+        hmp(f'change floppy{unit} "{path}" {fmt_for(path)}')
+        self.current_fd[unit] = path
+        row = self.fd_rows[unit]
+        if row.path != path:
+            row.path = path
+        self._refresh()
+
+    def swap_fd_dialog(self, unit):
+        dialog = Gtk.FileChooserDialog(
+            title="入れ替えるイメージを選択", parent=self,
+            action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                           "_開く", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        dialog.set_current_folder(start_dir(self.fd_rows[unit].path))
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if path:
+                remember_dir(path)
+                self._change(unit, path)
+        dialog.destroy()
+
+    def eject_fd(self, unit):
+        hmp(f"eject floppy{unit}")
+        self.current_fd[unit] = ""
+        self.fd_rows[unit].path = ""
+        self._refresh()
+
+    def create_hdd_dialog(self):
+        dialog = Gtk.Dialog(title="固定HDDイメージ作成", parent=self,
+                            modal=True)
+        dialog.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                           "作成", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        area = dialog.get_content_area()
+        area.set_spacing(6)
+        area.set_margin_top(10)
+        area.set_margin_bottom(10)
+        area.set_margin_start(10)
+        area.set_margin_end(10)
+
+        dest_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                           spacing=6)
+        dest_row.pack_start(Gtk.Label(label="保存先:"), False, False, 0)
+        dest_entry = Gtk.Entry()
+        dest_entry.set_text(os.path.join(HOME, "newdisk.img"))
+        dest_entry.set_hexpand(True)
+        dest_row.pack_start(dest_entry, True, True, 0)
+        pick = Gtk.Button(label="選択…")
+        dest_row.pack_start(pick, False, False, 0)
+        area.pack_start(dest_row, False, False, 0)
+
+        def on_pick(_btn):
+            chooser = Gtk.FileChooserDialog(
+                title="保存先を選択", parent=dialog,
+                action=Gtk.FileChooserAction.SAVE)
+            chooser.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                                "_保存", Gtk.ResponseType.ACCEPT)
+            chooser.set_do_overwrite_confirmation(True)
+            chooser.set_filename(dest_entry.get_text())
+            if chooser.run() == Gtk.ResponseType.ACCEPT:
+                path = chooser.get_filename()
+                if path:
+                    remember_dir(path)
+                    dest_entry.set_text(path)
+            chooser.destroy()
+
+        pick.connect("clicked", on_pick)
+
+        size_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                           spacing=6)
+        size_row.pack_start(Gtk.Label(label="サイズ:"), False, False, 0)
+        adj = Gtk.Adjustment(value=500, lower=1, upper=16384,
+                             step_increment=1, page_increment=100)
+        spin = Gtk.SpinButton(adjustment=adj, numeric=True)
+        size_row.pack_start(spin, False, False, 0)
+        size_row.pack_start(Gtk.Label(label="MB（固定サイズで作成）"),
+                            False, False, 0)
+        area.pack_start(size_row, False, False, 0)
+
+        dialog.show_all()
+        accepted = dialog.run() == Gtk.ResponseType.ACCEPT
+        path = dest_entry.get_text().strip()
+        size_mb = spin.get_value_as_int()
+        dialog.destroy()
+        if not accepted or not path:
+            return
+        create_fixed_image(path, size_mb)
+        for row in (self.hdd_row, self.hdd2_row):
+            if not row.path:
+                row.path = path
+                break
+        self._refresh()
+
+    def reset(self):
+        hmp("system_reset")
+
+    def quit_qemu(self):
+        if monitor_alive():
+            try:
+                hmp("quit")
+            except OSError:
+                pass
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+            self.proc = None
+        self.current_fd = ["", ""]
+        self._refresh()
+
+    def screenshot(self):
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        ppm = os.path.join(SHOT_DIR, f".shot-{stamp}.ppm")
+        png = os.path.join(SHOT_DIR, f"shot-{stamp}.png")
+        hmp(f"screendump {ppm}")
+        ppm_to_png(ppm, png)
+        os.unlink(ppm)
+        return png
+
+
+class LauncherApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="jp.local.qemu-pc98-launcher")
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = LauncherWindow(self)
+        win.present()
+
+
+def main():
+    app = LauncherApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

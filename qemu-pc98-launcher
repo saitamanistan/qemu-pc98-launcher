@@ -1,0 +1,14 @@
+#!/bin/bash
+# qemu-pc98 launcher entry point: find a Python with PyGObject (Gtk3)
+# and run the GUI.  Run on the Ubuntu desktop (needs a display).
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+CHECK='import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+for PY in python3 /usr/bin/python3 \
+          "$HOME"/.local/share/uv/python/cpython-3.12-*/bin/python3.12; do
+  if [ -x "$(command -v "$PY" 2>/dev/null)" ] && "$PY" -c "$CHECK" 2>/dev/null; then
+    exec "$PY" "$DIR/launcher.py" "$@"
+  fi
+done
+echo "Gtk3 を使える Python が見つかりません (python3-gi が必要です)" >&2
+exit 1
