@@ -19,7 +19,10 @@ second instance.  Closing the panel leaves QEMU running.
 
 The HDD images can only be chosen at start time: QEMU cannot
 hot-swap the IDE system disks of a running guest.  Two IDE hard
-disks (HDD / HDD2) are supported.
+disks (HDD / HDD2) are supported, plus two SASI hard disks
+(SASI / SASI2) through the fork's pc98-sasi board: an .hdi/.nhdi
+image there is attached with the geometry from its header, which
+is how 256-byte-sector hard disks are booted.
 
 GTK3 is used because it renders with cairo: reliable on the Xfce
 desktop and in headless X servers alike, with proper font smoothing
@@ -94,16 +97,15 @@ def fmt_for(path):
     return {".d88": "d88", ".fdi": "fdi", ".nfd": "nfd"}.get(ext, "raw")
 
 
-def hdi_data_region(path):
-    """(offset, size) of the disk-data region of an HDI image, or None.
+def _hdi_header(path):
+    """The parsed HDI header fields, or None.
 
     An HDI file prepends a header (4096 bytes in practice) to the raw
     disk data.  Its fields are little-endian u32: header size at 0x08,
     data size at 0x0C, then sector size, sectors/track, heads and
-    cylinders.  The QEMU fork has no HDI block driver, so an .hdi
-    attached as a plain file exposes the header as the first sectors
-    and the BIOS finds no IPL.  The sanity checks below make sure the
-    header really describes the file before it is trusted.
+    cylinders.  Returns (header size, data size, sector size,
+    sectors/track, heads, cylinders).  The sanity checks make sure
+    the header really describes the file before it is trusted.
     """
     try:
         with open(path, "rb") as f:
@@ -121,7 +123,21 @@ def hdi_data_region(path):
         return None
     if not dsize or dsize > fsize - hsize:
         return None
-    return hsize, dsize
+    return hsize, dsize, sec, spt, heads, cyls
+
+
+def hdi_data_region(path):
+    """(offset, size) of the disk-data region of an HDI image, or None.
+
+    The QEMU fork has no HDI block driver, so an .hdi attached as a
+    plain file exposes the header as the first sectors and the BIOS
+    finds no IPL; the raw offset/size wrapper in hdd_drive_args()
+    hides the header instead.
+    """
+    hdr = _hdi_header(path)
+    if hdr is None:
+        return None
+    return hdr[0], hdr[1]
 
 
 def hdd_drive_args(path, index):
@@ -146,13 +162,60 @@ def hdd_drive_args(path, index):
     return ["-drive", f"file={path},if=ide,index={index},format=raw"]
 
 
+def sasi_drive_args(paths):
+    """QEMU arguments for the SASI slots (a list of up to two paths).
+
+    Each image becomes an if=none drive named sasi<unit>, and one
+    pc98-sasi device binds the drives.  For an .hdi/.nhdi image the
+    data region is exposed through the same raw offset/size wrapper
+    as the IDE path, and the geometry properties are filled from the
+    image header: the board serves 256-byte blocks, so the header
+    geometry is what the guest must see.  An image whose header
+    fails the sanity checks (or a plain raw image) is attached
+    without geometry properties, with a warning on stderr for the
+    header case.
+    """
+    args = []
+    dev = []
+    for unit, path in enumerate(paths):
+        if not path:
+            continue
+        drive_id = f"sasi{unit}"
+        ext = os.path.splitext(path)[1].lower()
+        hdr = _hdi_header(path) if ext in (".hdi", ".nhdi") else None
+        if ext in (".hdi", ".nhdi") and hdr is None:
+            print(f"warning: {path}: HDI header not understood; "
+                  "attaching as a plain image", file=sys.stderr)
+        if hdr is not None:
+            off, size, sec, spt, heads, cyls = hdr
+            args += ["-drive",
+                     f"if=none,id={drive_id},driver=raw,offset={off},"
+                     f"size={size},file.driver=file,"
+                     f"file.filename={path}"]
+            dev += [f"drive{unit}={drive_id}",
+                    f"cylinders{unit}={cyls}", f"heads{unit}={heads}",
+                    f"sectors{unit}={spt}"]
+            if sec != 256:
+                print(f"warning: {path}: sector size {sec}, but the "
+                      "SASI board serves 256-byte blocks",
+                      file=sys.stderr)
+        else:
+            args += ["-drive",
+                     f"file={path},if=none,id={drive_id},format=raw"]
+            dev += [f"drive{unit}={drive_id}"]
+    if dev:
+        args += ["-device", "pc98-sasi," + ",".join(dev)]
+    return args
+
+
 # Interrupt lines the PC-9801-86 sound board can be jumpered to.
 # Which line a sound driver waits on depends on the software, so the
 # launcher offers the plausible set; 12 is the historical default.
 OPNA_IRQ_CHOICES = (3, 5, 6, 10, 12, 13)
 
 
-def build_command(machine="pc9821", hdd="", hdd2="", fd1="", fd2="",
+def build_command(machine="pc9821", hdd="", hdd2="", sasi="",
+                  sasi2="", fd1="", fd2="",
                   bioslog=False, sound=True, sound_irq=12, share="",
                   share_ro=False, icount_shift=None):
     cmd = [QEMU_BIN, "-machine", machine, "-display", "sdl",
@@ -175,6 +238,8 @@ def build_command(machine="pc9821", hdd="", hdd2="", fd1="", fd2="",
         cmd += hdd_drive_args(hdd, 0)
     if hdd2:
         cmd += hdd_drive_args(hdd2, 1)
+    if sasi or sasi2:
+        cmd += sasi_drive_args([sasi, sasi2])
     if share:
         mode = "ro" if share_ro else "rw"
         cmd += ["-drive",
@@ -388,6 +453,10 @@ class LauncherWindow(Gtk.ApplicationWindow):
         root.pack_start(self.hdd_row, False, False, 0)
         self.hdd2_row = DriveRow("HDD2", runtime=False)
         root.pack_start(self.hdd2_row, False, False, 0)
+        self.sasi_row = DriveRow("SASI", runtime=False)
+        root.pack_start(self.sasi_row, False, False, 0)
+        self.sasi2_row = DriveRow("SASI2", runtime=False)
+        root.pack_start(self.sasi2_row, False, False, 0)
         share_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                             spacing=6)
         self.share_row = DriveRow("共有", runtime=False, folder=True)
@@ -470,6 +539,8 @@ class LauncherWindow(Gtk.ApplicationWindow):
                  if self.speed_chk.get_active() else None)
         cmd = build_command(machine=machine, hdd=self.hdd_row.path,
                             hdd2=self.hdd2_row.path,
+                            sasi=self.sasi_row.path,
+                            sasi2=self.sasi2_row.path,
                             fd1=fd1, fd2=fd2,
                             bioslog=self.log_chk.get_active(),
                             sound=self.sound_chk.get_active(),
