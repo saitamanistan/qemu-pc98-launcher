@@ -7,6 +7,11 @@ binary defaults to the in-tree build in ~/qemu-pc98 and can be
 changed in the QEMU row (the choice is saved; $QEMU_PC98_BIN and
 PATH are honoured as fallbacks):
 
+The BASIC row optionally names a 32 KiB BASIC ROM image (the
+clean-room interpreter) that replaces the fork's bundled stub
+BASIC bank through the basic-rom machine property; the choice
+is saved, and an empty row keeps the stub.
+
 - start QEMU with a machine type, HDD / HDD2 / FDD1 / FDD2 images,
   an optional PC-9801-86 sound board (YM2608 OPNA) and the optional
   pc98bioslog plugin
@@ -126,6 +131,44 @@ def set_qemu_bin(path):
     state = _load_state()
     state["qemu_bin"] = path
     _save_state(state)
+
+
+BASIC_ROM_SIZE = 32768
+
+
+def saved_basic_rom():
+    """The BASIC ROM path saved in the settings, or "" when unset.
+
+    Unlike the QEMU binary there is no fallback: an unset BASIC
+    ROM simply means the fork's bundled stub BASIC bank runs.
+    """
+    return _load_state().get("basic_rom") or ""
+
+
+def set_basic_rom(path):
+    """Persist the chosen BASIC ROM path ("" clears the choice)."""
+    state = _load_state()
+    if path:
+        state["basic_rom"] = path
+    else:
+        state.pop("basic_rom", None)
+    _save_state(state)
+
+
+def basic_rom_error(path):
+    """Why the chosen BASIC ROM cannot be used, or "" when it can.
+
+    The fork's basic-rom machine property loads the file as the
+    32 KiB BASIC bank and refuses anything else, so the same
+    checks are made here to fail before QEMU is started.
+    """
+    if not path:
+        return ""
+    if not os.path.isfile(path):
+        return f"BASIC ROMが見つかりません: {path}"
+    if os.path.getsize(path) != BASIC_ROM_SIZE:
+        return f"BASIC ROMのサイズが32 KiBではありません: {path}"
+    return ""
 
 
 def qemu_bin():
@@ -289,7 +332,11 @@ OPNA_IRQ_CHOICES = (3, 5, 6, 10, 12, 13)
 def build_command(machine="pc9821", hdd="", hdd2="", sasi="",
                   sasi2="", fd1="", fd2="",
                   bioslog=False, sound=True, sound_irq=12, share="",
-                  share_ro=False, icount_shift=None):
+                  share_ro=False, icount_shift=None, basic_rom=""):
+    if basic_rom:
+        # The basic-rom machine property loads the file as the
+        # BASIC bank in place of the bundled stub.
+        machine = f"{machine},basic-rom={basic_rom}"
     cmd = [qemu_bin(), "-machine", machine, "-display", "sdl",
            "-monitor", f"unix:{MON_SOCK},server,nowait"]
     if icount_shift is not None:
@@ -522,6 +569,59 @@ class BinaryRow(Gtk.Box):
         dialog.destroy()
 
 
+class BasicRomRow(Gtk.Box):
+    """Picker row for the BASIC ROM image; the choice is persisted
+    in the settings file and used for the next start.  An empty
+    row keeps the fork's bundled stub BASIC bank."""
+
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL,
+                         spacing=6)
+        lab = Gtk.Label(label="BASIC")
+        lab.set_width_chars(6)
+        lab.set_xalign(0)
+        self.pack_start(lab, False, False, 0)
+        self.entry = Gtk.Entry()
+        self.entry.set_text(saved_basic_rom())
+        self.entry.connect("activate", lambda *_: self.commit())
+        self.pack_start(self.entry, True, True, 0)
+        pick = Gtk.Button(label="選択…")
+        pick.connect("clicked", self._on_pick)
+        self.pack_start(pick, False, False, 0)
+        clear = Gtk.Button(label="クリア")
+        clear.connect("clicked", self._on_clear)
+        self.pack_start(clear, False, False, 0)
+
+    @property
+    def path(self):
+        return self.entry.get_text().strip()
+
+    def commit(self):
+        """Save the path currently shown in the entry."""
+        set_basic_rom(self.path)
+
+    def _on_clear(self, _btn):
+        self.entry.set_text("")
+        self.commit()
+
+    def _on_pick(self, _btn):
+        dialog = Gtk.FileChooserDialog(
+            title="BASIC ROMイメージを選択",
+            parent=self.get_toplevel(),
+            action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                           "_開く", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        dialog.set_current_folder(start_dir(self.path))
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if path:
+                remember_dir(path)
+                self.entry.set_text(path)
+                self.commit()
+        dialog.destroy()
+
+
 class LauncherWindow(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="qemu-pc98 ランチャー")
@@ -568,6 +668,8 @@ class LauncherWindow(Gtk.ApplicationWindow):
 
         self.qemu_row = BinaryRow()
         root.pack_start(self.qemu_row, False, False, 0)
+        self.basic_row = BasicRomRow()
+        root.pack_start(self.basic_row, False, False, 0)
         self.hdd_row = DriveRow("HDD", runtime=False)
         root.pack_start(self.hdd_row, False, False, 0)
         self.hdd2_row = DriveRow("HDD2", runtime=False)
@@ -663,6 +765,17 @@ class LauncherWindow(Gtk.ApplicationWindow):
             dialog.run()
             dialog.destroy()
             return
+        self.basic_row.commit()
+        rom_error = basic_rom_error(self.basic_row.path)
+        if rom_error:
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text=rom_error)
+            dialog.run()
+            dialog.destroy()
+            return
         machine = "pc9821" if self.rb_9821.get_active() else "pc9801"
         fd1, fd2 = self.fd_rows[0].path, self.fd_rows[1].path
         shift = (self.speed_spin.get_value_as_int()
@@ -678,7 +791,8 @@ class LauncherWindow(Gtk.ApplicationWindow):
                                 self.irq_combo.get_active_text()),
                             share=self.share_row.path,
                             share_ro=self.share_ro_chk.get_active(),
-                            icount_shift=shift)
+                            icount_shift=shift,
+                            basic_rom=self.basic_row.path)
         self.proc = subprocess.Popen(cmd, env=qemu_child_env(),
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
