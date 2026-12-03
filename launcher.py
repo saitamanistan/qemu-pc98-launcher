@@ -133,14 +133,14 @@ def _is_executable(path):
 def saved_qemu_bin():
     """The QEMU binary path saved in the settings, or "" when it is
     unset or no longer points at an executable."""
-    path = _load_state().get("qemu_bin") or ""
+    path = os.path.expanduser(_load_state().get("qemu_bin") or "")
     return path if _is_executable(path) else ""
 
 
 def set_qemu_bin(path):
     """Persist the chosen QEMU binary path in the settings file."""
     state = _load_state()
-    state["qemu_bin"] = path
+    state["qemu_bin"] = os.path.expanduser(path)
     _save_state(state)
 
 
@@ -153,14 +153,14 @@ def saved_basic_rom():
     Unlike the QEMU binary there is no fallback: an unset BASIC
     ROM simply means the fork's bundled stub BASIC bank runs.
     """
-    return _load_state().get("basic_rom") or ""
+    return os.path.expanduser(_load_state().get("basic_rom") or "")
 
 
 def set_basic_rom(path):
     """Persist the chosen BASIC ROM path ("" clears the choice)."""
     state = _load_state()
     if path:
-        state["basic_rom"] = path
+        state["basic_rom"] = os.path.expanduser(path)
     else:
         state.pop("basic_rom", None)
     _save_state(state)
@@ -175,6 +175,7 @@ def basic_rom_error(path):
     """
     if not path:
         return ""
+    path = os.path.expanduser(path)
     if not os.path.isfile(path):
         return f"BASIC ROMが見つかりません: {path}"
     if os.path.getsize(path) != BASIC_ROM_SIZE:
@@ -642,7 +643,7 @@ class DriveRow(Gtk.Box):
 
     @property
     def path(self):
-        return self.entry.get_text().strip()
+        return os.path.expanduser(self.entry.get_text().strip())
 
     @path.setter
     def path(self, value):
@@ -663,6 +664,7 @@ class BinaryRow(Gtk.Box):
         self.entry = Gtk.Entry()
         self.entry.set_text(qemu_bin())
         self.entry.connect("activate", lambda *_: self.commit())
+        self.entry.connect("focus-out-event", self._on_focus_out)
         self.pack_start(self.entry, True, True, 0)
         pick = Gtk.Button(label="選択…")
         pick.connect("clicked", self._on_pick)
@@ -670,12 +672,18 @@ class BinaryRow(Gtk.Box):
 
     @property
     def path(self):
-        return self.entry.get_text().strip()
+        return os.path.expanduser(self.entry.get_text().strip())
 
     def commit(self):
         """Save the path currently shown in the entry, if any."""
         if self.path:
             set_qemu_bin(self.path)
+
+    def _on_focus_out(self, *_args):
+        """Commit on focus loss too, so a pasted or typed path
+        takes effect without pressing Enter first."""
+        self.commit()
+        return False
 
     def _on_pick(self, _btn):
         dialog = Gtk.FileChooserDialog(
@@ -709,6 +717,7 @@ class BasicRomRow(Gtk.Box):
         self.entry = Gtk.Entry()
         self.entry.set_text(saved_basic_rom())
         self.entry.connect("activate", lambda *_: self.commit())
+        self.entry.connect("focus-out-event", self._on_focus_out)
         self.pack_start(self.entry, True, True, 0)
         pick = Gtk.Button(label="選択…")
         pick.connect("clicked", self._on_pick)
@@ -719,11 +728,17 @@ class BasicRomRow(Gtk.Box):
 
     @property
     def path(self):
-        return self.entry.get_text().strip()
+        return os.path.expanduser(self.entry.get_text().strip())
 
     def commit(self):
         """Save the path currently shown in the entry."""
         set_basic_rom(self.path)
+
+    def _on_focus_out(self, *_args):
+        """Commit on focus loss too, so a pasted or typed path
+        takes effect without pressing Enter first."""
+        self.commit()
+        return False
 
     def _on_clear(self, _btn):
         self.entry.set_text("")
