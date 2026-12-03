@@ -77,34 +77,34 @@ STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
 DIPSW_DEFAULT = (0x7c, 0xce, 0xde)
 DIPSW_DESCRIPTIONS = (
     (
-        "CRTモード。OFF: 400ライン系、ON: 200ライン系。",
-        "予約。参照したPC-9821の設定メニューでは項目なし。",
-        "プラズマディスプレイ。OFF: 使用する、ON: 使用しない。",
-        "FDD番号割当。OFF: 内蔵#3/#4・外付#1/#2、ON: 内蔵#1/#2・外付#3/#4。",
-        "RS-232C送信モード。SW1-6と組み合わせて同期方式を選択。",
-        "RS-232C送信モード。SW1-5と組み合わせて同期方式を選択。",
-        "固定ディスクのセクタ長。512バイト／256バイト。",
-        "グラフィックモード。拡張（4096色中16色）／標準（8色）。",
+        "ON: 200ライン系\nOFF: 400ライン系",
+        "ON: 1（機種固有）\nOFF: 0（機種固有）",
+        "ON: プラズマ表示を使用しない\nOFF: プラズマ表示を使用する",
+        "ON: 内蔵#1/#2・外付#3/#4\nOFF: 内蔵#3/#4・外付#1/#2",
+        "ON: 同期方式コードを1にする\nOFF: 0にする（SW1-6と組合せ）",
+        "ON: 同期方式コードを1にする\nOFF: 0にする（SW1-5と組合せ）",
+        "ON: 256バイト\nOFF: 512バイト",
+        "ON: 標準（8色）\nOFF: 拡張（4096色中16色）",
     ),
     (
-        "BASICの起動モード。ターミナルモード／BASICモード。",
-        "テキスト画面の行数。25行／20行。",
-        "メモリースイッチ。保持する／初期化する。",
-        "内蔵固定ディスク。切り離す／使用する。",
-        "GDCクロック設定。5 MHz／2.5 MHz。",
-        "内蔵IDEディスク機能。ONで有効。",
-        "モデル固有設定。参照したセットアップ項目にはなし。",
-        "BIOSのPRXDUPD状態フラグに反映される設定。",
+        "ON: ターミナルモード\nOFF: BASICモード",
+        "ON: 25行表示\nOFF: 20行表示",
+        "ON: メモリースイッチを初期化\nOFF: 内容を保持",
+        "ON: 内蔵固定ディスクを使用\nOFF: 切り離す",
+        "ON: 2.5 MHz\nOFF: 5 MHz",
+        "ON: 内蔵IDEディスクを有効\nOFF: 無効",
+        "ON: 1（機種固有）\nOFF: 0（機種固有）",
+        "ON: PRXDUPD bit 5を0にする\nOFF: bit 5を1にする",
     ),
     (
-        "フロッピーディスクモード。SW3-2と組み合わせて容量・自動判別を選択。",
-        "フロッピーディスクモード。640 KB／1 MB／自動判別を選択。",
-        "フロッピーモーター制御。停止制御をしない／15秒後に停止。",
-        "DMAクロック。高速／互換。",
-        "内蔵RAM領域。切り離す／有効にする。",
-        "CPUモード。High／Low。",
-        "予約。参照したPC-9821の設定メニューでは項目なし。",
-        "予約。参照したPC-9821の設定メニューでは項目なし。",
+        "ON: モードコード上位ビット=1\nOFF: 0（SW3-2と組合せ）",
+        "ON: モードコード下位ビット=1\nOFF: 0（640K/1M/自動判別を選択）",
+        "ON: 15秒後にモーター停止\nOFF: 停止制御をしない",
+        "ON: 高速DMAクロック\nOFF: 互換クロック",
+        "ON: 内蔵RAM領域を有効\nOFF: 切り離す",
+        "ON: Lowモード\nOFF: Highモード",
+        "ON: 1（機種固有）\nOFF: 0（機種固有）",
+        "ON: BIOSへV30種別を通知\nOFF: 286/386種別を通知",
     ),
 )
 
@@ -891,7 +891,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
         dipsw_page.set_margin_start(8)
         dipsw_page.set_margin_end(8)
         intro = Gtk.Label(
-            label=("各スイッチは1ビットずつ設定します。チェック時はON、外すとOFFです。\n"
+            label=("各ビットをトグルスイッチで設定します。右側がON、左側がOFFです。\n"
                    "PC-9821のセットアップ項目です。項目や割当は機種により異なります。\n"
                    "設定変更は次回起動時から反映されます。\n"
                    "既定値: SW1=7c / SW2=ce / SW3=de"))
@@ -900,6 +900,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
         intro.set_max_width_chars(90)
         dipsw_page.pack_start(intro, False, False, 0)
         self.dipsw_controls = [[], [], []]
+        self.dipsw_state_labels = [[], [], []]
         bank_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for bank, (value, descriptions) in enumerate(
                 zip(saved_dipsw(), DIPSW_DESCRIPTIONS)):
@@ -911,17 +912,24 @@ class LauncherWindow(Gtk.ApplicationWindow):
             switches.set_margin_start(6)
             switches.set_margin_end(6)
             self.dipsw_controls[bank] = []
+            self.dipsw_state_labels[bank] = []
             for bit in range(8):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                               spacing=6)
                 state = "ON" if value & (1 << bit) else "OFF"
-                toggle = Gtk.CheckButton(
-                    label=f"{bank + 1}-{bit + 1} {state}")
+                bit_label = Gtk.Label(label=f"SW{bank + 1}-{bit + 1}")
+                bit_label.set_xalign(0)
+                row.pack_start(bit_label, False, False, 0)
+                toggle = Gtk.Switch()
                 toggle.set_active(bool(value & (1 << bit)))
-                toggle.connect("toggled", self._on_dipsw_toggled,
+                toggle.connect("notify::active", self._on_dipsw_toggled,
                                bank, bit)
                 self.dipsw_controls[bank].append(toggle)
                 row.pack_start(toggle, False, False, 0)
+                state_label = Gtk.Label(label=state)
+                state_label.set_width_chars(3)
+                self.dipsw_state_labels[bank].append(state_label)
+                row.pack_start(state_label, False, False, 0)
                 description = Gtk.Label(label=descriptions[bit])
                 description.set_xalign(0)
                 description.set_line_wrap(True)
@@ -1096,10 +1104,9 @@ class LauncherWindow(Gtk.ApplicationWindow):
                          if toggle.get_active())
                      for bank in self.dipsw_controls)
 
-    def _on_dipsw_toggled(self, _toggle, _bank, _bit):
-        _toggle.set_label(
-            f"{_bank + 1}-{_bit + 1} "
-            f"{'ON' if _toggle.get_active() else 'OFF'}")
+    def _on_dipsw_toggled(self, _toggle, _property, _bank, _bit):
+        self.dipsw_state_labels[_bank][_bit].set_text(
+            "ON" if _toggle.get_active() else "OFF")
         values = self._current_dipsw()
         set_dipsw(values)
 
