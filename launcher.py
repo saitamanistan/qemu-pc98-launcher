@@ -74,37 +74,37 @@ DEFAULT_HDD_CANDIDATES = [
 ]
 STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
                           "state.json")
-DIPSW_DEFAULT = (0x7c, 0xce, 0xde)
+DIPSW_DEFAULT = (0x3e, 0x73, 0x7b)
 DIPSW_DESCRIPTIONS = (
     (
-        "ON: 200ライン系\nOFF: 400ライン系",
-        "ON: 1（機種固有）\nOFF: 0（機種固有）",
-        "ON: プラズマ表示を使用しない\nOFF: プラズマ表示を使用する",
-        "ON: 内蔵#1/#2・外付#3/#4\nOFF: 内蔵#3/#4・外付#1/#2",
-        "ON: 同期方式コードを1にする\nOFF: 0にする（SW1-6と組合せ）",
-        "ON: 同期方式コードを1にする\nOFF: 0にする（SW1-5と組合せ）",
-        "ON: 256バイト\nOFF: 512バイト",
-        "ON: 標準（8色）\nOFF: 拡張（4096色中16色）",
+        "ON: 400ライン系\nOFF: 200ライン系",
+        "ON: 0（機種固有）\nOFF: 1（機種固有）",
+        "ON: プラズマ表示を使用する\nOFF: 使用しない",
+        "ON: 内蔵#3/#4・外付#1/#2\nOFF: 内蔵#1/#2・外付#3/#4",
+        "ON: 同期方式コードを0にする\nOFF: 1にする（SW1-6と組合せ）",
+        "ON: 同期方式コードを0にする\nOFF: 1にする（SW1-5と組合せ）",
+        "ON: 512バイト\nOFF: 256バイト",
+        "ON: 拡張（4096色中16色）\nOFF: 標準（8色）",
     ),
     (
-        "ON: ターミナルモード\nOFF: BASICモード",
-        "ON: 25行表示\nOFF: 20行表示",
-        "ON: メモリースイッチを初期化\nOFF: 内容を保持",
-        "ON: 内蔵固定ディスクを使用\nOFF: 切り離す",
-        "ON: 2.5 MHz\nOFF: 5 MHz",
-        "ON: 内蔵IDEディスクを有効\nOFF: 無効",
-        "ON: 1（機種固有）\nOFF: 0（機種固有）",
-        "ON: PRXDUPD bit 5を0にする\nOFF: bit 5を1にする",
+        "ON: BASICモード\nOFF: ターミナルモード",
+        "ON: 20行表示\nOFF: 25行表示",
+        "ON: 内容を保持\nOFF: メモリースイッチを初期化",
+        "ON: 内蔵固定ディスクを切り離す\nOFF: 使用する",
+        "ON: 5 MHz\nOFF: 2.5 MHz",
+        "ON: 内蔵IDEディスクを無効\nOFF: 有効",
+        "ON: 0（機種固有）\nOFF: 1（機種固有）",
+        "ON: PRXDUPD bit 5を1にする\nOFF: bit 5を0にする",
     ),
     (
-        "ON: モードコード上位ビット=1\nOFF: 0（SW3-2と組合せ）",
-        "ON: モードコード下位ビット=1\nOFF: 0（640K/1M/自動判別を選択）",
+        "ON: モードコード上位ビット=0\nOFF: 1（SW3-2と組合せ）",
+        "ON: モードコード下位ビット=0\nOFF: 1（640K/1M/自動判別を選択）",
         "ON: 15秒後にモーター停止\nOFF: 停止制御をしない",
-        "ON: 高速DMAクロック\nOFF: 互換クロック",
-        "ON: 内蔵RAM領域を有効\nOFF: 切り離す",
+        "ON: 互換DMAクロック\nOFF: 高速クロック",
+        "ON: 内蔵RAM領域を切り離す\nOFF: 有効にする",
         "ON: Lowモード\nOFF: Highモード",
-        "ON: 1（機種固有）\nOFF: 0（機種固有）",
-        "ON: BIOSへV30種別を通知\nOFF: 286/386種別を通知",
+        "ON: 0（機種固有）\nOFF: 1（機種固有）",
+        "ON: BIOSへ286/386種別を通知\nOFF: V30種別を通知",
     ),
 )
 
@@ -891,10 +891,10 @@ class LauncherWindow(Gtk.ApplicationWindow):
         dipsw_page.set_margin_start(8)
         dipsw_page.set_margin_end(8)
         intro = Gtk.Label(
-            label=("各ビットをトグルスイッチで設定します。右側がON、左側がOFFです。\n"
+            label=("各ビットをトグルスイッチで設定します。ONはビット0、OFFはビット1です。\n"
                    "PC-9821のセットアップ項目です。項目や割当は機種により異なります。\n"
                    "設定変更は次回起動時から反映されます。\n"
-                   "既定値: SW1=7c / SW2=ce / SW3=de"))
+                   "NP21W既定値: SW1=3e / SW2=73 / SW3=7b"))
         intro.set_xalign(0)
         intro.set_line_wrap(True)
         intro.set_max_width_chars(90)
@@ -916,12 +916,12 @@ class LauncherWindow(Gtk.ApplicationWindow):
             for bit in range(8):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                               spacing=6)
-                state = "ON" if value & (1 << bit) else "OFF"
+                state = "ON" if not value & (1 << bit) else "OFF"
                 bit_label = Gtk.Label(label=f"SW{bank + 1}-{bit + 1}")
                 bit_label.set_xalign(0)
                 row.pack_start(bit_label, False, False, 0)
                 toggle = Gtk.Switch()
-                toggle.set_active(bool(value & (1 << bit)))
+                toggle.set_active(not bool(value & (1 << bit)))
                 toggle.connect("notify::active", self._on_dipsw_toggled,
                                bank, bit)
                 self.dipsw_controls[bank].append(toggle)
@@ -1105,7 +1105,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
 
     def _current_dipsw(self):
         return tuple(sum((1 << bit) for bit, toggle in enumerate(bank)
-                         if toggle.get_active())
+                         if not toggle.get_active())
                      for bank in self.dipsw_controls)
 
     def _on_dipsw_toggled(self, _toggle, _property, _bank, _bit):
