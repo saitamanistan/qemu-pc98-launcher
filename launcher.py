@@ -925,11 +925,15 @@ class LauncherWindow(Gtk.ApplicationWindow):
                 toggle.connect("notify::active", self._on_dipsw_toggled,
                                bank, bit)
                 self.dipsw_controls[bank].append(toggle)
+                off_label = Gtk.Label(label="OFF")
+                on_label = Gtk.Label(label="ON")
+                off_label.set_markup("<b>OFF</b>" if state == "OFF" else "OFF")
+                on_label.set_markup("<b>ON</b>" if state == "ON" else "ON")
+                self.dipsw_state_labels[bank].append(
+                    (off_label, on_label))
+                row.pack_start(off_label, False, False, 0)
                 row.pack_start(toggle, False, False, 0)
-                state_label = Gtk.Label(label=state)
-                state_label.set_width_chars(3)
-                self.dipsw_state_labels[bank].append(state_label)
-                row.pack_start(state_label, False, False, 0)
+                row.pack_start(on_label, False, False, 0)
                 description = Gtk.Label(label=descriptions[bit])
                 description.set_xalign(0)
                 description.set_line_wrap(True)
@@ -1105,8 +1109,9 @@ class LauncherWindow(Gtk.ApplicationWindow):
                      for bank in self.dipsw_controls)
 
     def _on_dipsw_toggled(self, _toggle, _property, _bank, _bit):
-        self.dipsw_state_labels[_bank][_bit].set_text(
-            "ON" if _toggle.get_active() else "OFF")
+        off_label, on_label = self.dipsw_state_labels[_bank][_bit]
+        off_label.set_markup("OFF" if _toggle.get_active() else "<b>OFF</b>")
+        on_label.set_markup("<b>ON</b>" if _toggle.get_active() else "ON")
         values = self._current_dipsw()
         set_dipsw(values)
 
