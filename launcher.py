@@ -44,6 +44,7 @@ desktop and in headless X servers alike, with proper font smoothing
 """
 
 import json
+import locale
 import os
 import shutil
 import socket
@@ -76,34 +77,34 @@ STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
 DIPSW_DEFAULT = (0x7c, 0xce, 0xde)
 DIPSW_DESCRIPTIONS = (
     (
-        "画面ラインモード。OFF (値0) は400ライン、ON (値1) は200ライン。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "GDC の表示初期化に使用。OFF (値0) でプラズマ表示プロファイルを選択。",
-        "FDC の優先ドライブ。ON (値1) は内蔵優先、OFF (値0) は外付け優先。",
-        "マウス種別の選択に使う2ビットの一方。",
-        "マウス種別の選択に使う2ビットの一方。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "GDC 初期化時の同期パラメーター選択に使用。",
+        "CRTモード。OFF: 400ライン系、ON: 200ライン系。",
+        "予約。参照したPC-9821の設定メニューでは項目なし。",
+        "プラズマディスプレイ。OFF: 使用する、ON: 使用しない。",
+        "FDD番号割当。OFF: 内蔵#3/#4・外付#1/#2、ON: 内蔵#1/#2・外付#3/#4。",
+        "RS-232C送信モード。SW1-6と組み合わせて同期方式を選択。",
+        "RS-232C送信モード。SW1-5と組み合わせて同期方式を選択。",
+        "固定ディスクのセクタ長。512バイト／256バイト。",
+        "グラフィックモード。拡張（4096色中16色）／標準（8色）。",
     ),
     (
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "BIOS の INT 18h/AH=0Ah に渡す画面モードの列数設定に使用。",
-        "BIOS の INT 18h/AH=0Ah に渡す画面モードの行数設定に使用。",
-        "ポート 871Eh で読み出す追加スイッチ。",
-        "ON (値1) で NP21W は IDE ハードディスク機能を有効化。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "BIOS の PRXDUPD 状態フラグ生成に使用。",
+        "BASICの起動モード。ターミナルモード／BASICモード。",
+        "テキスト画面の行数。25行／20行。",
+        "メモリースイッチ。保持する／初期化する。",
+        "内蔵固定ディスク。切り離す／使用する。",
+        "GDCクロック設定。5 MHz／2.5 MHz。",
+        "内蔵IDEディスク機能。ONで有効。",
+        "モデル固有設定。参照したセットアップ項目にはなし。",
+        "BIOSのPRXDUPD状態フラグに反映される設定。",
     ),
     (
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
-        "OFF (値0) で BIOS の CPU 種別フラグと拡張メモリー判定が変わる。",
+        "フロッピーディスクモード。SW3-2と組み合わせて容量・自動判別を選択。",
+        "フロッピーディスクモード。640 KB／1 MB／自動判別を選択。",
+        "フロッピーモーター制御。停止制御をしない／15秒後に停止。",
+        "DMAクロック。高速／互換。",
+        "内蔵RAM領域。切り離す／有効にする。",
+        "CPUモード。High／Low。",
+        "予約。参照したPC-9821の設定メニューでは項目なし。",
+        "予約。参照したPC-9821の設定メニューでは項目なし。",
     ),
 )
 
@@ -639,6 +640,16 @@ if "--build-command" in sys.argv:
     print(build_command(hdd=hdd))
     sys.exit(0)
 
+# Pango uses LC_CTYPE to choose CJK glyph forms.  Some desktop launchers
+# export LC_ALL=C.UTF-8 even when LANG is Japanese, which selects Chinese
+# punctuation and glyph shapes for this Japanese interface.
+os.environ.pop("LC_ALL", None)
+os.environ["LC_CTYPE"] = "ja_JP.UTF-8"
+try:
+    locale.setlocale(locale.LC_ALL, "")
+except locale.Error:
+    pass
+
 import gi
 
 # kaz's desktop is Xfce on X11; without this, GTK may pick the
@@ -879,11 +890,15 @@ class LauncherWindow(Gtk.ApplicationWindow):
         dipsw_page.set_margin_top(8)
         dipsw_page.set_margin_start(8)
         dipsw_page.set_margin_end(8)
-        dipsw_page.pack_start(
-            Gtk.Label(label=("各スイッチは1ビットずつ設定します。チェックありが値1です。"
-                             "NP21W の既定値: SW1=7c / SW2=ce / SW3=de。"
-                             "変更は次回起動時から反映されます。")),
-            False, False, 0)
+        intro = Gtk.Label(
+            label=("各スイッチは1ビットずつ設定します。チェック時はON、外すとOFFです。\n"
+                   "PC-9821のセットアップ項目です。項目や割当は機種により異なります。\n"
+                   "設定変更は次回起動時から反映されます。\n"
+                   "既定値: SW1=7c / SW2=ce / SW3=de"))
+        intro.set_xalign(0)
+        intro.set_line_wrap(True)
+        intro.set_max_width_chars(90)
+        dipsw_page.pack_start(intro, False, False, 0)
         self.dipsw_controls = [[], [], []]
         bank_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for bank, (value, descriptions) in enumerate(
@@ -899,7 +914,9 @@ class LauncherWindow(Gtk.ApplicationWindow):
             for bit in range(8):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                               spacing=6)
-                toggle = Gtk.CheckButton(label=f"{bank + 1}-{bit + 1}")
+                state = "ON" if value & (1 << bit) else "OFF"
+                toggle = Gtk.CheckButton(
+                    label=f"{bank + 1}-{bit + 1} {state}")
                 toggle.set_active(bool(value & (1 << bit)))
                 toggle.connect("toggled", self._on_dipsw_toggled,
                                bank, bit)
@@ -908,13 +925,17 @@ class LauncherWindow(Gtk.ApplicationWindow):
                 description = Gtk.Label(label=descriptions[bit])
                 description.set_xalign(0)
                 description.set_line_wrap(True)
-                description.set_max_width_chars(32)
+                description.set_max_width_chars(18)
                 row.pack_start(description, True, True, 0)
                 switches.pack_start(row, False, False, 0)
             frame.add(switches)
             bank_box.pack_start(frame, True, True, 0)
-        dipsw_page.pack_start(bank_box, True, True, 0)
-        notebook.append_page(dipsw_page, Gtk.Label(label="DIPSW"))
+        dipsw_page.pack_start(bank_box, False, False, 0)
+        dipsw_scroll = Gtk.ScrolledWindow()
+        dipsw_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                Gtk.PolicyType.AUTOMATIC)
+        dipsw_scroll.add(dipsw_page)
+        notebook.append_page(dipsw_scroll, Gtk.Label(label="DIPSW"))
 
         self.qemu_row = BinaryRow()
         main_page.pack_start(self.qemu_row, False, False, 0)
@@ -1076,6 +1097,9 @@ class LauncherWindow(Gtk.ApplicationWindow):
                      for bank in self.dipsw_controls)
 
     def _on_dipsw_toggled(self, _toggle, _bank, _bit):
+        _toggle.set_label(
+            f"{_bank + 1}-{_bit + 1} "
+            f"{'ON' if _toggle.get_active() else 'OFF'}")
         values = self._current_dipsw()
         set_dipsw(values)
 
