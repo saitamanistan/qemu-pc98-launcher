@@ -146,6 +146,24 @@ def qemu_bin():
     return DEFAULT_QEMU_BIN
 
 
+def qemu_child_env():
+    """Environment for the spawned QEMU process.
+
+    Based on the current environment, with the locally built QEMU
+    dependencies prepended to LD_LIBRARY_PATH.  SDL_VIDEODRIVER
+    defaults to x11: under a Wayland desktop SDL's native backend
+    may receive no relative mouse motion (e.g. when the host feeds
+    the session an absolute pointer), while the XWayland path
+    works.  An explicitly set SDL_VIDEODRIVER is left untouched.
+    """
+    env = dict(os.environ)
+    deps = os.path.join(HOME, "qemu-deps", "usr", "lib",
+                        "x86_64-linux-gnu")
+    env["LD_LIBRARY_PATH"] = deps + ":" + env.get("LD_LIBRARY_PATH", "")
+    env.setdefault("SDL_VIDEODRIVER", "x11")
+    return env
+
+
 def fmt_for(path):
     ext = os.path.splitext(path)[1].lower()
     return {".d88": "d88", ".fdi": "fdi", ".nfd": "nfd"}.get(ext, "raw")
@@ -661,11 +679,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
                             share=self.share_row.path,
                             share_ro=self.share_ro_chk.get_active(),
                             icount_shift=shift)
-        env = dict(os.environ)
-        deps = os.path.join(HOME, "qemu-deps", "usr", "lib",
-                            "x86_64-linux-gnu")
-        env["LD_LIBRARY_PATH"] = deps + ":" + env.get("LD_LIBRARY_PATH", "")
-        self.proc = subprocess.Popen(cmd, env=env,
+        self.proc = subprocess.Popen(cmd, env=qemu_child_env(),
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         self.current_fd = [fd1, fd2]
