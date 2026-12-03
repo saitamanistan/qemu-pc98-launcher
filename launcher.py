@@ -12,6 +12,12 @@ clean-room interpreter) that replaces the fork's bundled stub
 BASIC bank through the basic-rom machine property; the choice
 is saved, and an empty row keeps the stub.
 
+The VNCモード toggle serves the guest display over VNC instead
+of an SDL window (QEMU builds with VNC enabled only) and opens a
+viewer on it.  Under a Wayland desktop the SDL window may get no
+relative mouse motion from an absolute host pointer, while VNC
+delivers absolute pointer events, so the bus mouse works there.
+
 - start QEMU with a machine type, HDD / HDD2 / FDD1 / FDD2 images,
   an optional PC-9801-86 sound board (YM2608 OPNA) and the optional
   pc98bioslog plugin
@@ -54,6 +60,11 @@ QEMU_BIN = DEFAULT_QEMU_BIN
 MON_SOCK = os.path.join(HOME, "pc98-mon.sock")
 BIOSLOG_SO = os.path.join(HOME, "pc98bioslog.so")
 BIOSLOG_FILE = os.path.join(HOME, "pc98-bios.log")
+VNC_QEMU_BIN = os.path.join(HOME, "qemu-pc98-vnc-wt", "build",
+                            "qemu-system-i386")
+# User-level VNC viewer installs live here (see vnc_viewer_command).
+VNC_VIEWER_DIRS = [os.path.join(HOME, "tools", "vnc-viewer", "root",
+                                "usr", "bin")]
 SHOT_DIR = os.path.join(HOME, "pc98-shots")
 SHARE = "/mnt/hgfs/share"
 DEFAULT_HDD_CANDIDATES = [
@@ -207,6 +218,116 @@ def qemu_child_env():
     return env
 
 
+def saved_vnc_mode():
+    """Whether VNC mode is on in the saved settings (default off)."""
+    return bool(_load_state().get("vnc_mode"))
+
+
+def set_vnc_mode(on):
+    """Persist the VNC mode toggle in the settings file."""
+    state = _load_state()
+    if on:
+        state["vnc_mode"] = True
+    else:
+        state.pop("vnc_mode", None)
+    _save_state(state)
+
+
+def binary_supports_vnc(path):
+    """Whether the QEMU binary at path was built with VNC support.
+
+    "-display help" does not list vnc even on VNC builds of this
+    QEMU, but "-help" only documents the -display vnc / -vnc
+    options when VNC is compiled in, so that text is the test.
+    """
+    try:
+        out = subprocess.run([path, "-help"], env=qemu_child_env(),
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    text = out.stdout + out.stderr
+    return any(line.startswith("-display vnc=") or
+               line.startswith("-vnc ")
+               for line in text.splitlines())
+
+
+def _port_in_use(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
+def pick_vnc_display(first=9):
+    """The first VNC display number, counting up from `first`,
+    whose TCP port (5900 + display) is not already in use on
+    localhost."""
+    n = first
+    while n < first + 100 and _port_in_use(5900 + n):
+        n += 1
+    return n
+
+
+def wait_vnc_port(display, proc, timeout=5.0):
+    """Wait until a VNC server accepts a connection on the display
+    port; False when the QEMU process exits first or the timeout
+    passes."""
+    deadline = time.time() + timeout
+    port = 5900 + display
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if _port_in_use(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def vnc_viewer_command(display):
+    """(argv, env) opening a VNC viewer on the given display, or
+    None when no viewer is installed.
+
+    Viewers on PATH win; user-level installs in VNC_VIEWER_DIRS are
+    the fallback, with their private library directory prepended to
+    LD_LIBRARY_PATH in env.  Each viewer takes the address in its
+    own form: gvncviewer and the TigerVNC viewers want
+    host:display, GNOME Connections and Vinagre want a vnc:// URL,
+    and Remmina wants it after -c.
+    """
+    port = 5900 + display
+    for name in ("gvncviewer", "vncviewer", "xtigervncviewer",
+                 "gnome-connections", "remmina", "vinagre"):
+        exe = shutil.which(name)
+        libdir = ""
+        if not exe:
+            for d in VNC_VIEWER_DIRS:
+                cand = os.path.join(d, name)
+                if _is_executable(cand):
+                    exe = cand
+                    lib = os.path.join(
+                        os.path.dirname(os.path.dirname(cand)),
+                        "lib", "x86_64-linux-gnu")
+                    if os.path.isdir(lib):
+                        libdir = lib
+                    break
+        if not exe:
+            continue
+        if name == "remmina":
+            args = ["-c", f"vnc://localhost:{port}"]
+        elif name in ("gnome-connections", "vinagre"):
+            args = [f"vnc://localhost:{port}"]
+        else:
+            args = [f"localhost:{display}"]
+        env = dict(os.environ)
+        if libdir:
+            env["LD_LIBRARY_PATH"] = (libdir + ":" +
+                                      env.get("LD_LIBRARY_PATH", ""))
+        return [exe] + args, env
+    return None
+
+
 def fmt_for(path):
     ext = os.path.splitext(path)[1].lower()
     return {".d88": "d88", ".fdi": "fdi", ".nfd": "nfd"}.get(ext, "raw")
@@ -332,12 +453,16 @@ OPNA_IRQ_CHOICES = (3, 5, 6, 10, 12, 13)
 def build_command(machine="pc9821", hdd="", hdd2="", sasi="",
                   sasi2="", fd1="", fd2="",
                   bioslog=False, sound=True, sound_irq=12, share="",
-                  share_ro=False, icount_shift=None, basic_rom=""):
+                  share_ro=False, icount_shift=None, basic_rom="",
+                  vnc_display=None):
     if basic_rom:
         # The basic-rom machine property loads the file as the
         # BASIC bank in place of the bundled stub.
         machine = f"{machine},basic-rom={basic_rom}"
-    cmd = [qemu_bin(), "-machine", machine, "-display", "sdl",
+    # VNC mode replaces the SDL window with a VNC server on the
+    # given display; without it the display is SDL as before.
+    display = "sdl" if vnc_display is None else f"vnc=:{vnc_display}"
+    cmd = [qemu_bin(), "-machine", machine, "-display", display,
            "-monitor", f"unix:{MON_SOCK},server,nowait"]
     if icount_shift is not None:
         # Pace the guest with QEMU's instruction counter instead of
@@ -627,6 +752,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="qemu-pc98 ランチャー")
         self.set_default_size(760, -1)
         self.proc = None
+        self.viewer_proc = None
         self.current_fd = ["", ""]
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -655,6 +781,12 @@ class LauncherWindow(Gtk.ApplicationWindow):
         opt.pack_start(self.irq_combo, False, False, 0)
         self.log_chk = Gtk.CheckButton(label="BIOSログ")
         opt.pack_start(self.log_chk, False, False, 0)
+        self.vnc_chk = Gtk.CheckButton(label="VNCモード")
+        self.vnc_chk.set_active(saved_vnc_mode())
+        self.vnc_chk.connect(
+            "toggled",
+            lambda btn: set_vnc_mode(btn.get_active()))
+        opt.pack_start(self.vnc_chk, False, False, 0)
         self.speed_chk = Gtk.CheckButton(label="速度制限")
         opt.pack_start(self.speed_chk, False, False, 0)
         speed_adj = Gtk.Adjustment(value=7, lower=4, upper=10,
@@ -776,6 +908,23 @@ class LauncherWindow(Gtk.ApplicationWindow):
             dialog.run()
             dialog.destroy()
             return
+        vnc_display = None
+        if self.vnc_chk.get_active():
+            if not binary_supports_vnc(binary):
+                text = ("このQEMUバイナリはVNCが無効なビルドです:\n"
+                        f"{binary}")
+                if _is_executable(VNC_QEMU_BIN):
+                    text += ("\n\nVNC対応ビルドがQEMU行で選択できます:\n"
+                             f"{VNC_QEMU_BIN}")
+                dialog = Gtk.MessageDialog(
+                    transient_for=self, modal=True,
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.OK,
+                    text=text)
+                dialog.run()
+                dialog.destroy()
+                return
+            vnc_display = pick_vnc_display()
         machine = "pc9821" if self.rb_9821.get_active() else "pc9801"
         fd1, fd2 = self.fd_rows[0].path, self.fd_rows[1].path
         shift = (self.speed_spin.get_value_as_int()
@@ -792,12 +941,50 @@ class LauncherWindow(Gtk.ApplicationWindow):
                             share=self.share_row.path,
                             share_ro=self.share_ro_chk.get_active(),
                             icount_shift=shift,
-                            basic_rom=self.basic_row.path)
+                            basic_rom=self.basic_row.path,
+                            vnc_display=vnc_display)
         self.proc = subprocess.Popen(cmd, env=qemu_child_env(),
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         self.current_fd = [fd1, fd2]
+        if vnc_display is not None:
+            self._open_vnc_viewer(vnc_display)
         self._refresh()
+
+    def _open_vnc_viewer(self, display):
+        """Open a VNC viewer on a just-started VNC-mode QEMU.
+
+        Waits for the VNC port to accept a connection first.  The
+        viewer is left running, like QEMU itself; when no viewer is
+        installed (or QEMU did not come up), a dialog shows the
+        address instead.  QEMU keeps running either way.
+        """
+        port = 5900 + display
+        ready = wait_vnc_port(display, self.proc)
+        found = vnc_viewer_command(display) if ready else None
+        if found is not None:
+            argv, env = found
+            try:
+                self.viewer_proc = subprocess.Popen(
+                    argv, env=env, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                return
+            except OSError:
+                pass
+        if ready:
+            text = (f"VNCサーバーを起動しました: localhost:{port}"
+                    f"（表示 :{display}）\n"
+                    "VNCビューアが見つからないため、"
+                    "自動では開けませんでした。")
+        else:
+            text = "QEMUのVNCサーバーが応答しませんでした。"
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=text)
+        dialog.run()
+        dialog.destroy()
 
     def _change(self, unit, path):
         hmp(f'change floppy{unit} "{path}" {fmt_for(path)}')
