@@ -73,6 +73,39 @@ DEFAULT_HDD_CANDIDATES = [
 ]
 STATE_PATH = os.path.join(HOME, ".config", "qemu-pc98-launcher",
                           "state.json")
+DIPSW_DEFAULT = (0x7c, 0xce, 0xde)
+DIPSW_DESCRIPTIONS = (
+    (
+        "画面ラインモード。OFF (値0) は400ライン、ON (値1) は200ライン。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "GDC の表示初期化に使用。OFF (値0) でプラズマ表示プロファイルを選択。",
+        "FDC の優先ドライブ。ON (値1) は内蔵優先、OFF (値0) は外付け優先。",
+        "マウス種別の選択に使う2ビットの一方。",
+        "マウス種別の選択に使う2ビットの一方。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "GDC 初期化時の同期パラメーター選択に使用。",
+    ),
+    (
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "BIOS の INT 18h/AH=0Ah に渡す画面モードの列数設定に使用。",
+        "BIOS の INT 18h/AH=0Ah に渡す画面モードの行数設定に使用。",
+        "ポート 871Eh で読み出す追加スイッチ。",
+        "ON (値1) で NP21W は IDE ハードディスク機能を有効化。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "BIOS の PRXDUPD 状態フラグ生成に使用。",
+    ),
+    (
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "NP21W の参照コードでは用途を特定できないモデル別スイッチ。",
+        "OFF (値0) で BIOS の CPU 種別フラグと拡張メモリー判定が変わる。",
+    ),
+)
 
 
 def _load_state():
@@ -231,6 +264,26 @@ def set_vnc_mode(on):
         state["vnc_mode"] = True
     else:
         state.pop("vnc_mode", None)
+    _save_state(state)
+
+
+def saved_dipsw():
+    """Return the three saved DIP switch bytes or NP21W defaults."""
+    values = _load_state().get("dipsw")
+    if (isinstance(values, list) and len(values) == 3 and
+            all(type(value) is int and 0 <= value <= 0xff
+                for value in values)):
+        return tuple(values)
+    return DIPSW_DEFAULT
+
+
+def set_dipsw(values):
+    """Persist SW1, SW2, and SW3 as byte values."""
+    if len(values) != 3 or any(not 0 <= value <= 0xff
+                               for value in values):
+        raise ValueError("DIP switch values must be three bytes")
+    state = _load_state()
+    state["dipsw"] = list(values)
     _save_state(state)
 
 
@@ -455,7 +508,11 @@ def build_command(machine="pc9821", hdd="", hdd2="", sasi="",
                   sasi2="", fd1="", fd2="",
                   bioslog=False, sound=True, sound_irq=12, share="",
                   share_ro=False, icount_shift=None, basic_rom="",
-                  vnc_display=None):
+                  vnc_display=None, dipsw=DIPSW_DEFAULT):
+    if len(dipsw) != 3 or any(not 0 <= value <= 0xff for value in dipsw):
+        raise ValueError("DIP switch values must be three bytes")
+    dipsw_value = dipsw[0] | (dipsw[1] << 8) | (dipsw[2] << 16)
+    machine = f"{machine},dipsw=0x{dipsw_value:06x}"
     if basic_rom:
         # The basic-rom machine property loads the file as the
         # BASIC bank in place of the bundled stub.
@@ -777,6 +834,11 @@ class LauncherWindow(Gtk.ApplicationWindow):
         root.set_margin_end(10)
         self.add(root)
 
+        notebook = Gtk.Notebook()
+        root.pack_start(notebook, True, True, 0)
+        main_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        notebook.append_page(main_page, Gtk.Label(label="起動設定"))
+
         opt = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         opt.pack_start(Gtk.Label(label="マシン:"), False, False, 0)
         self.rb_9821 = Gtk.RadioButton(label="pc9821")
@@ -811,27 +873,68 @@ class LauncherWindow(Gtk.ApplicationWindow):
         opt.pack_start(self.speed_spin, False, False, 0)
         opt.pack_start(Gtk.Label(label="（大きいほど遅い）"),
                        False, False, 0)
-        root.pack_start(opt, False, False, 0)
+        main_page.pack_start(opt, False, False, 0)
+
+        dipsw_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        dipsw_page.set_margin_top(8)
+        dipsw_page.set_margin_start(8)
+        dipsw_page.set_margin_end(8)
+        dipsw_page.pack_start(
+            Gtk.Label(label=("各スイッチは1ビットずつ設定します。チェックありが値1です。"
+                             "NP21W の既定値: SW1=7c / SW2=ce / SW3=de。"
+                             "変更は次回起動時から反映されます。")),
+            False, False, 0)
+        self.dipsw_controls = [[], [], []]
+        bank_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for bank, (value, descriptions) in enumerate(
+                zip(saved_dipsw(), DIPSW_DESCRIPTIONS)):
+            frame = Gtk.Frame(label=f"SW{bank + 1}")
+            switches = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                               spacing=3)
+            switches.set_margin_top(6)
+            switches.set_margin_bottom(6)
+            switches.set_margin_start(6)
+            switches.set_margin_end(6)
+            self.dipsw_controls[bank] = []
+            for bit in range(8):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                              spacing=6)
+                toggle = Gtk.CheckButton(label=f"{bank + 1}-{bit + 1}")
+                toggle.set_active(bool(value & (1 << bit)))
+                toggle.connect("toggled", self._on_dipsw_toggled,
+                               bank, bit)
+                self.dipsw_controls[bank].append(toggle)
+                row.pack_start(toggle, False, False, 0)
+                description = Gtk.Label(label=descriptions[bit])
+                description.set_xalign(0)
+                description.set_line_wrap(True)
+                description.set_max_width_chars(32)
+                row.pack_start(description, True, True, 0)
+                switches.pack_start(row, False, False, 0)
+            frame.add(switches)
+            bank_box.pack_start(frame, True, True, 0)
+        dipsw_page.pack_start(bank_box, True, True, 0)
+        notebook.append_page(dipsw_page, Gtk.Label(label="DIPSW"))
 
         self.qemu_row = BinaryRow()
-        root.pack_start(self.qemu_row, False, False, 0)
+        main_page.pack_start(self.qemu_row, False, False, 0)
         self.basic_row = BasicRomRow()
-        root.pack_start(self.basic_row, False, False, 0)
+        main_page.pack_start(self.basic_row, False, False, 0)
         self.hdd_row = DriveRow("HDD", runtime=False)
-        root.pack_start(self.hdd_row, False, False, 0)
+        main_page.pack_start(self.hdd_row, False, False, 0)
         self.hdd2_row = DriveRow("HDD2", runtime=False)
-        root.pack_start(self.hdd2_row, False, False, 0)
+        main_page.pack_start(self.hdd2_row, False, False, 0)
         self.sasi_row = DriveRow("SASI", runtime=False)
-        root.pack_start(self.sasi_row, False, False, 0)
+        main_page.pack_start(self.sasi_row, False, False, 0)
         self.sasi2_row = DriveRow("SASI2", runtime=False)
-        root.pack_start(self.sasi2_row, False, False, 0)
+        main_page.pack_start(self.sasi2_row, False, False, 0)
         share_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                             spacing=6)
         self.share_row = DriveRow("共有", runtime=False, folder=True)
         share_box.pack_start(self.share_row, True, True, 0)
         self.share_ro_chk = Gtk.CheckButton(label="読取専用")
         share_box.pack_start(self.share_ro_chk, False, False, 0)
-        root.pack_start(share_box, False, False, 0)
+        main_page.pack_start(share_box, False, False, 0)
         self.fd_rows = [DriveRow("FDD1", runtime=True),
                         DriveRow("FDD2", runtime=True)]
         for unit, row in enumerate(self.fd_rows):
@@ -839,7 +942,7 @@ class LauncherWindow(Gtk.ApplicationWindow):
                                  lambda *_a, u=unit: self.swap_fd_dialog(u))
             row.eject_btn.connect("clicked",
                                   lambda *_a, u=unit: self.eject_fd(u))
-            root.pack_start(row, False, False, 0)
+            main_page.pack_start(row, False, False, 0)
 
         ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.start_btn = Gtk.Button(label="起動")
@@ -858,11 +961,11 @@ class LauncherWindow(Gtk.ApplicationWindow):
         self.create_btn.connect("clicked",
                                 lambda *_: self.create_hdd_dialog())
         ctl.pack_start(self.create_btn, False, False, 0)
-        root.pack_start(ctl, False, False, 0)
+        main_page.pack_start(ctl, False, False, 0)
 
         self.status = Gtk.Label(label="")
         self.status.set_xalign(0)
-        root.pack_start(self.status, False, False, 0)
+        main_page.pack_start(self.status, False, False, 0)
 
         self.show_all()
         hdd = next((p for p in DEFAULT_HDD_CANDIDATES
@@ -957,7 +1060,8 @@ class LauncherWindow(Gtk.ApplicationWindow):
                             share_ro=self.share_ro_chk.get_active(),
                             icount_shift=shift,
                             basic_rom=self.basic_row.path,
-                            vnc_display=vnc_display)
+                            vnc_display=vnc_display,
+                            dipsw=self._current_dipsw())
         self.proc = subprocess.Popen(cmd, env=qemu_child_env(),
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
@@ -965,6 +1069,15 @@ class LauncherWindow(Gtk.ApplicationWindow):
         if vnc_display is not None:
             self._open_vnc_viewer(vnc_display)
         self._refresh()
+
+    def _current_dipsw(self):
+        return tuple(sum((1 << bit) for bit, toggle in enumerate(bank)
+                         if toggle.get_active())
+                     for bank in self.dipsw_controls)
+
+    def _on_dipsw_toggled(self, _toggle, _bank, _bit):
+        values = self._current_dipsw()
+        set_dipsw(values)
 
     def _open_vnc_viewer(self, display):
         """Open a VNC viewer on a just-started VNC-mode QEMU.
